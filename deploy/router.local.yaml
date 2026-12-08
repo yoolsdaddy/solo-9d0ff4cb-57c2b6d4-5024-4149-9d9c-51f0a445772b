@@ -1,0 +1,10 @@
+# Local (non-Docker) self-test configuration. Mirrors deploy/router.yaml but
+# points at 127.0.0.1 backends instead of Compose service names.
+listen: 127.0.0.1:18443
+admin: 127.0.0.1:18081
+pre_read_budget_bytes: 16384
+client_hello_timeout_seconds: 3
+idle_timeout_seconds: 300
+routes:
+  asset.example.com: 127.0.0.1:19001
+  inspect.example.com: 127.0.0.1:19002

@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Locally generated demo certificates (the image regenerates its own at build)
+certs/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.log

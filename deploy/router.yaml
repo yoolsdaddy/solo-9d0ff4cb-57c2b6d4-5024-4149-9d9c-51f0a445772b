@@ -1,0 +1,19 @@
+# Router runtime configuration (mounted into the router container).
+listen: 0.0.0.0:443
+admin: 0.0.0.0:8081
+
+# Shared ceiling for bytes buffered by connections that have not yet produced
+# a routable ClientHello. Connections already forwarding do not consume this.
+# 16 KiB is intentionally small so the /demo/overflow experiment can exhaust
+# it with a couple of dozen slow connections.
+pre_read_budget_bytes: 16384
+
+# A pending connection that has not completed its ClientHello by then is
+# closed and its buffered bytes are returned to the shared budget.
+client_hello_timeout_seconds: 5
+idle_timeout_seconds: 300
+
+# SNI -> backend host:port. Both backends terminate TLS themselves.
+routes:
+  asset.example.com: backend-asset:8443
+  inspect.example.com: backend-inspect:8443

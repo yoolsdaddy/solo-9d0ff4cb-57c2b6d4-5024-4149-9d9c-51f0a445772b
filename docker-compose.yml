@@ -1,0 +1,91 @@
+name: sni-router-demo
+
+services:
+  # Shared HTTPS entry: TCP forwarder that routes by TLS SNI.
+  router:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "-m", "router", "--config", "/etc/router/router.yaml"]
+    working_dir: /srv/app
+    ports:
+      - "${ROUTER_PUBLISH_PORT:-8443}:443"
+    volumes:
+      - ./deploy/router.yaml:/etc/router/router.yaml:ro
+    environment:
+      PYTHONPATH: /srv/app
+    depends_on:
+      - backend-asset
+      - backend-inspect
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=2).status==200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  backend-asset:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - "python"
+      - "-m"
+      - "backend.server"
+    working_dir: /srv/app
+    environment:
+      PYTHONPATH: /srv/app
+      SERVICE_NAME: asset
+      SERVICE_DISPLAY: "资产台"
+      BACKEND_PORT: "8443"
+      TLS_KEYFILE: /srv/certs/asset/server.key
+      TLS_CERTFILE: /srv/certs/asset/server.crt
+    expose:
+      - "8443"
+    restart: unless-stopped
+
+  backend-inspect:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - "python"
+      - "-m"
+      - "backend.server"
+    working_dir: /srv/app
+    environment:
+      PYTHONPATH: /srv/app
+      SERVICE_NAME: inspect
+      SERVICE_DISPLAY: "巡检台"
+      BACKEND_PORT: "8443"
+      TLS_KEYFILE: /srv/certs/inspect/server.key
+      TLS_CERTFILE: /srv/certs/inspect/server.crt
+    expose:
+      - "8443"
+    restart: unless-stopped
+
+  # Plain-HTTP demo console with the interactive /docs experiments.
+  console:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - "uvicorn"
+      - "console.app:app"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+    working_dir: /srv/app
+    ports:
+      - "${CONSOLE_PUBLISH_PORT:-8000}:8000"
+    environment:
+      PYTHONPATH: /srv/app
+      ROUTER_HOST: router
+      ROUTER_PORT: "443"
+      ADMIN_URL: http://router:8081
+      ASSET_SNI: asset.example.com
+      INSPECT_SNI: inspect.example.com
+    depends_on:
+      - router
+    restart: unless-stopped
