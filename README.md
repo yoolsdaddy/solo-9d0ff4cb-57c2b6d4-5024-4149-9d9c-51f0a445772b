@@ -41,7 +41,7 @@ app/
   console/       演示台 FastAPI 应用
 scripts/gen_certs.py   演示用 CA 与两张站点证书生成（仅限开发/演示）
 deploy/          router.yaml（容器用）、router.local.yaml（本机自测用）
-tests/           29 个测试：解析器单元、额度单元、真实 TLS 端到端
+tests/           35 个测试：解析器单元、额度单元、真实 TLS 端到端、优雅停机
 docker-compose.yml / Dockerfile / requirements.txt
 ```
 
@@ -65,6 +65,7 @@ docker compose up --build
 listen: 0.0.0.0:443
 pre_read_budget_bytes: 16384          # 待分流连接共享的预读内存上限
 client_hello_timeout_seconds: 5       # ClientHello 超时即关闭并释放额度
+shutdown_grace_seconds: 8             # SIGTERM 后转发连接的最长收尾等待
 routes:
   asset.example.com: backend-asset:8443
   inspect.example.com: backend-inspect:8443
@@ -84,6 +85,13 @@ routes:
   后续吞吐不受预读上限影响。
 - **转发健壮性**：`drain()` 自然传递背压；单方向 EOF 半关闭下游；SSL 传输
   不支持 `write_eof`、对端已消失等情况都被抑制，不影响另一方向收尾。
+- **优雅停机（SIGTERM/SIGINT）**：收到信号立即关闭监听套接字、停止接入；
+  尚未毕业（仍在预读/连后端）的连接被取消并立刻归还预读额度；已在双向转发
+  的连接继续收发，一侧半关闭后另一侧仍可把剩余数据传完。所有转发连接清完即
+  退出；超过 `shutdown_grace_seconds` 仍未结束的连接被强制关闭，保证进程在
+  Docker `SIGKILL`（compose 配置为 15s 宽限）之前自行退出。停机全程 admin
+  保持可用，`/stats` 的 `shutdown` 与 `forwarding_count` 字段实时反映剩余
+  转发连接数（演示台 `/docs` 的 `/router/stats` 同源代理该 JSON）。
 - **明确拒绝**：非 handshake 的首条 record、SSLv2 旧式 ClientHello、首条
   handshake 不是 ClientHello、超长 record、扩展越界等结构性错误直接关连接。
 
@@ -95,7 +103,7 @@ routes:
 | `GET /demo/slow?hold_seconds=3` | 把 ClientHello 切成小块慢速发送，展示待分流期间预读额度逐字节增长、关闭后立即归零 |
 | `GET /demo/overflow?connections=10&payload_bytes=6144` | 用“声明大分片、只传部分载荷”的 TLS record 压满共享额度，展示超额连接被立即关闭并计数、释放后额度归零 |
 | `GET /demo/unroutable?sni=unknown.example.net` | 完整 ClientHello 但 SNI 无路由，路由器静默关闭 |
-| `GET /router/stats` | 代理 router admin 的实时 JSON |
+| `GET /router/stats` | 代理 router admin 的实时 JSON，含 `forwarding_count`、`forwarding_connections` 与 `shutdown`（停机进度/剩余转发连接） |
 
 ## 本机自测（无 Docker 时的等价流程）
 
@@ -115,16 +123,19 @@ pytest -q
 
 ## 实测结果（本机，Python 3.11 + OpenSSL 3.0）
 
-`pytest -q`：**29 passed**，覆盖
+`pytest -q`：**35 passed**，覆盖
 
 - 解析器：单包/逐字节/任意块大小/多 record 重组、尾随字节保留、无 SNI、
   SSLv2 与非 handshake 拒绝、超长 record、扩展越界等；
 - 额度：预留/归还、超额拒绝计数、并发串行化、不会减成负数；
 - 端到端：两个 SNI 真实 TLS 握手落到不同后端、逐字节与跨 record 分片、
   无路由关闭、ClientHello 超时关闭并释放额度、超额度拒绝、客户端中途断开、
-  转发连接不占预读额度。
+  转发连接不占预读额度；
+- 优雅停机（`tests/test_shutdown.py`，6 个）：空闲即退、预读连接在停机时被
+  取消并归还额度、半关闭后反向数据继续传完、超过等待上限强制关闭、停机后
+  拒绝新接入且 `/stats` 实时反映剩余转发数、毕业瞬间即释放预读额度。
 
-进程级实测（经真实 uvicorn + 路由器链路）：
+进程级实测（经真实 uvicorn + 路由器链路，对路由器进程直接发真实 SIGTERM）：
 
 - 两个 SNI 均协商 **TLSv1.3 / TLS_AES_256_GCM_SHA384**，证书链校验
   `Verify return code: 0 (ok)`，分别返回资产台/巡检台身份；
@@ -133,6 +144,20 @@ pytest -q
   关闭，`rejected_total` 累计、全部释放后 `used_bytes` 归零；
 - 超时：仅发 record 头的连接在 3s 后被 EOF 关闭，`closed_timeout` +1 且额度归还；
 - 明文/非法首字节：`closed_invalid` +1 且连接被关闭；无路由 SNI：`closed_no_route` +1。
+
+停机专项进程级实测（真实子进程 + 真实信号）：
+
+- **空闲退出**：无连接时发 SIGTERM，进程 **0.03s** 内以退出码 0 结束，日志走完
+  `shutdown complete, exiting`；
+- **半关闭回包**：客户端半关闭发送侧、后端在收到停机信号后继续流式回 512 KiB，
+  字节一个不少地全部到达（`received 524288/524288`），连接清完后进程退出，
+  未触发强制关闭计数；停机过程中经演示台 `/router/stats` 仍能读到
+  `shutdown.in_progress=true`、`remaining_forwarding=1`；
+- **超时停机**：同时持有 1 条预读连接（占 5B 额度）与 1 条永不结束的转发连接，
+  SIGTERM 后预读连接立即 EOF、额度立刻归零，转发连接在 `shutdown_grace_seconds=1`
+  到期后被强制关闭（`force-closing 1 connection(s)`），客户端收到 EOF，进程
+  **1.04s** 退出（退出码 0），远早于 compose 配置的 15s 强杀时限；
+- SIGINT 与 SIGTERM 走同一条停机路径，行为一致。
 
 ## 已知限制 / 未完成项
 

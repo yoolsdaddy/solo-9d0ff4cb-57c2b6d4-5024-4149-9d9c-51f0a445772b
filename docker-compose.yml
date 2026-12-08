@@ -22,6 +22,10 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+    # Give the router's graceful drain room to finish; it self-exits once
+    # forwarding connections drain or shutdown_grace_seconds forces them.
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
     restart: unless-stopped
 
   backend-asset:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import signal
 
@@ -31,11 +32,39 @@ async def _amain(config: RouterConfig) -> None:
             loop.add_signal_handler(sig, stop.set)
         except NotImplementedError:  # pragma: no cover - Windows
             pass
+
+    serve_task = asyncio.create_task(router.serve())
+    stop_wait = asyncio.create_task(stop.wait())
     try:
-        await asyncio.gather(router.serve(), stop.wait())
+        # Whichever happens first: the termination signal, or serve() dying
+        # on its own (e.g. the listen port could not be bound).
+        await asyncio.wait(
+            {serve_task, stop_wait}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if serve_task.done() and not stop.is_set():
+            # Propagate the startup/runtime failure instead of idling forever.
+            serve_task.result()
+        logging.getLogger("sni_router").info(
+            "termination signal received, beginning graceful shutdown"
+        )
+        # Unblock serve_forever() and close the listening socket.
+        serve_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await serve_task
+        # Stop accepting, drop pre-read connections, drain forwarding ones
+        # until they finish or the grace deadline forces them closed.
+        await router.shutdown()
     finally:
+        stop_wait.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await stop_wait
+        # The admin endpoint stays up throughout draining so /stats (proxied
+        # by the console /docs page) keeps reporting the remaining forwarding
+        # connections until the very end.
         admin.close()
-        await admin.wait_closed()
+        with contextlib.suppress(Exception):
+            await admin.wait_closed()
+        logging.getLogger("sni_router").info("shutdown complete, exiting")
 
 
 def main() -> None:
@@ -45,10 +74,11 @@ def main() -> None:
     _setup_logging()
     config = RouterConfig.load(args.config)
     logging.getLogger("sni_router").info(
-        "starting with routes=%s budget=%dB hello_timeout=%ss",
+        "starting with routes=%s budget=%dB hello_timeout=%ss shutdown_grace=%ss",
         config.routes,
         config.pre_read_budget_bytes,
         config.client_hello_timeout_seconds,
+        config.shutdown_grace_seconds,
     )
     asyncio.run(_amain(config))
 

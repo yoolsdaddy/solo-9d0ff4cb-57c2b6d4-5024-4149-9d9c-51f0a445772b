@@ -32,6 +32,10 @@ class RouterConfig:
     pre_read_budget_bytes: int = 1 << 20
     client_hello_timeout_seconds: float = 5.0
     idle_timeout_seconds: float = 300.0
+    # Upper bound on graceful shutdown: forwarding connections still open
+    # when this elapses are closed forcibly so the process exits before the
+    # container runtime sends SIGKILL.
+    shutdown_grace_seconds: float = 8.0
     routes: dict[str, str] = field(default_factory=dict)
 
     @staticmethod
@@ -71,6 +75,9 @@ class RouterConfig:
         cfg.idle_timeout_seconds = float(
             raw.get("idle_timeout_seconds", cfg.idle_timeout_seconds)
         )
+        cfg.shutdown_grace_seconds = float(
+            raw.get("shutdown_grace_seconds", cfg.shutdown_grace_seconds)
+        )
         routes = raw.get("routes") or {}
         if not isinstance(routes, dict):
             raise ValueError("'routes' must be a domain -> host:port mapping")
@@ -93,6 +100,10 @@ class RouterConfig:
             )
         if os.getenv("IDLE_TIMEOUT_SECONDS"):
             cfg.idle_timeout_seconds = float(os.environ["IDLE_TIMEOUT_SECONDS"])
+        if os.getenv("SHUTDOWN_GRACE_SECONDS"):
+            cfg.shutdown_grace_seconds = float(
+                os.environ["SHUTDOWN_GRACE_SECONDS"]
+            )
         if os.getenv("ROUTES_JSON"):
             import json
 

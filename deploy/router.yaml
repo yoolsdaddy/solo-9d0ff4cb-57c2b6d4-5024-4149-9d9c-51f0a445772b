@@ -13,6 +13,12 @@ pre_read_budget_bytes: 16384
 client_hello_timeout_seconds: 5
 idle_timeout_seconds: 300
 
+# On SIGTERM the router stops accepting immediately and drops connections
+# still in the pre-read stage. Connections already forwarding may finish
+# (including half-closed drains); anything still open after this many
+# seconds is closed forcibly so the process exits before Docker's SIGKILL.
+shutdown_grace_seconds: 8
+
 # SNI -> backend host:port. Both backends terminate TLS themselves.
 routes:
   asset.example.com: backend-asset:8443
